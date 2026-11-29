@@ -9,7 +9,12 @@ import time
 from pathlib import Path
 
 import qrcode
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -18,6 +23,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+
 from telethon import TelegramClient, errors, functions, types
 from telethon.sessions import StringSession
 
@@ -27,20 +33,38 @@ from telethon.sessions import StringSession
 # ============================================================
 
 logging.basicConfig(
-    level=logging.INFO,
+    level=logging.WARNING,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+
 log = logging.getLogger("username-monitor")
+
+# Не выводим в лог HTTP-запросы к Bot API с токеном в URL.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 ACCESS_PASSWORD = os.environ["ACCESS_PASSWORD"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
+
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 
-DB_PATH = os.getenv("DB_PATH", "/data/bot.db")
-REQUEST_DELAY = max(2.0, float(os.getenv("REQUEST_DELAY", "2")))
-MAX_PAIRS = max(1, min(100, int(os.getenv("MAX_PAIRS", "20"))))
+DB_PATH = os.getenv("DB_PATH", "/data/pairs.db")
+
+# Минимальная пауза между проверками.
+BASE_DELAY = max(5.0, float(os.getenv("BASE_DELAY", "15")))
+
+# Максимум адаптивного интервала.
+MAX_DELAY = max(BASE_DELAY, float(os.getenv("MAX_DELAY", "300")))
+
+MAX_PAIRS = max(
+    1,
+    min(100, int(os.getenv("MAX_PAIRS", "20"))),
+)
+
+# После такого времени без FloodWait интервал осторожно снижается.
+STABLE_SECONDS = 24 * 60 * 60
 
 if not ACCESS_PASSWORD:
     raise ValueError("ACCESS_PASSWORD не должен быть пустым")
@@ -84,6 +108,23 @@ db.executescript(
     """
 )
 
+# Миграция базы предыдущей версии с парами.
+user_columns = {
+    row["name"]
+    for row in db.execute("PRAGMA table_info(users)").fetchall()
+}
+
+if "adaptive_delay" not in user_columns:
+    db.execute(
+        "ALTER TABLE users ADD COLUMN adaptive_delay REAL"
+    )
+
+if "stable_since" not in user_columns:
+    db.execute(
+        "ALTER TABLE users "
+        "ADD COLUMN stable_since INTEGER NOT NULL DEFAULT 0"
+    )
+
 db.commit()
 
 
@@ -104,9 +145,15 @@ def register_user(user):
     execute(
         """
         INSERT INTO users (
-            telegram_id, name, username, allowed, created_at
+            telegram_id,
+            name,
+            username,
+            allowed,
+            adaptive_delay,
+            stable_since,
+            created_at
         )
-        VALUES (?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(telegram_id) DO UPDATE SET
             name = excluded.name,
             username = excluded.username
@@ -116,6 +163,8 @@ def register_user(user):
             user.full_name or "",
             user.username or "",
             1 if user.id == ADMIN_ID else 0,
+            BASE_DELAY,
+            int(time.time()),
             int(time.time()),
         ),
     )
@@ -126,7 +175,12 @@ def is_allowed(user_id):
         return True
 
     row = get_user(user_id)
-    return bool(row and row["allowed"] and not row["blocked"])
+
+    return bool(
+        row
+        and row["allowed"]
+        and not row["blocked"]
+    )
 
 
 def get_pairs(user_id, active_only=False):
@@ -138,6 +192,88 @@ def get_pairs(user_id, active_only=False):
     sql += " ORDER BY id"
 
     return db.execute(sql, (user_id,)).fetchall()
+
+
+def current_delay(row):
+    value = row["adaptive_delay"]
+
+    if value is None:
+        return BASE_DELAY
+
+    return max(BASE_DELAY, min(MAX_DELAY, float(value)))
+
+
+def record_flood(user_id, seconds):
+    """
+    Сохраняем обязательную паузу Telegram и увеличиваем
+    интервал последующих проверок.
+    """
+    row = get_user(user_id)
+
+    if not row:
+        return 0
+
+    now = int(time.time())
+    until = now + int(seconds) + 5
+
+    new_delay = min(
+        MAX_DELAY,
+        max(BASE_DELAY, current_delay(row) * 2),
+    )
+
+    execute(
+        """
+        UPDATE users
+        SET flood_until = MAX(flood_until, ?),
+            adaptive_delay = ?,
+            stable_since = ?
+        WHERE telegram_id = ?
+        """,
+        (
+            until,
+            new_delay,
+            until,
+            user_id,
+        ),
+    )
+
+    return new_delay
+
+
+def maybe_reduce_delay(user_id):
+    """
+    Раз в сутки стабильной работы снижаем интервал на 10%,
+    но не ниже BASE_DELAY.
+    """
+    row = get_user(user_id)
+
+    if not row:
+        return
+
+    now = int(time.time())
+    stable_since = row["stable_since"] or now
+
+    if now - stable_since < STABLE_SECONDS:
+        return
+
+    new_delay = max(
+        BASE_DELAY,
+        current_delay(row) * 0.9,
+    )
+
+    execute(
+        """
+        UPDATE users
+        SET adaptive_delay = ?,
+            stable_since = ?
+        WHERE telegram_id = ?
+        """,
+        (
+            new_delay,
+            now,
+            user_id,
+        ),
+    )
 
 
 def make_client(session=""):
@@ -171,7 +307,10 @@ async def stop_task(collection, user_id):
     except asyncio.CancelledError:
         pass
     except Exception:
-        log.exception("Ошибка остановки задачи user=%s", user_id)
+        log.exception(
+            "Ошибка остановки задачи пользователя %s",
+            user_id,
+        )
 
 
 async def stop_worker(user_id):
@@ -190,7 +329,7 @@ async def notify(application, user_id, text):
         )
     except Exception:
         log.warning(
-            "Не удалось отправить сообщение user=%s",
+            "Не удалось отправить сообщение пользователю %s",
             user_id,
         )
 
@@ -200,21 +339,6 @@ async def delete_message(message):
         await message.delete()
     except Exception:
         pass
-
-
-def save_flood(user_id, seconds):
-    until = int(time.time()) + int(seconds) + 5
-
-    execute(
-        """
-        UPDATE users
-        SET flood_until = MAX(flood_until, ?)
-        WHERE telegram_id = ?
-        """,
-        (until, user_id),
-    )
-
-    return until
 
 
 # ============================================================
@@ -282,17 +406,17 @@ async def show_menu(message, user_id, text="Главное меню:"):
 
 
 INSTRUCTIONS = (
-    "✅ Доступ открыт!\n\n"
+    "✅ 1Доступ открыт!\n\n"
     "Как начать:\n\n"
     "1. Нажмите «📱 Подключить аккаунт».\n"
     "2. В Telegram откройте Настройки → Устройства → "
     "Подключить устройство и отсканируйте QR-код.\n"
     "3. Нажмите «➕ Добавить пару».\n"
-    "4. Укажите существующий публичный username своего канала.\n"
-    "5. Укажите username, который хотите назначить этому каналу.\n"
+    "4. Укажите текущий публичный username своего канала.\n"
+    "5. Укажите username, который хотите назначить каналу.\n"
     "6. При необходимости настройте приоритет пары.\n\n"
     "⚠️ При успехе текущий основной username канала будет заменён.\n\n"
-    "🔐 Сессия аккаунта сохраняется на хостинге бота. "
+    "🔐 Сессия аккаунта хранится на хостинге бота. "
     "Подключайте аккаунт, только если доверяете владельцу "
     "бота и хостинга.\n\n"
     "Если Telegram запросит пароль двухэтапной защиты, "
@@ -347,6 +471,7 @@ async def monitor_user(application, user_id):
             if not row or not is_allowed(user_id) or not row["session"]:
                 return
 
+            # Обязательная пауза Telegram сохраняется в базе.
             remaining = row["flood_until"] - time.time()
 
             if remaining > 0:
@@ -357,7 +482,7 @@ async def monitor_user(application, user_id):
 
             if not pairs:
                 schedule.clear()
-                await asyncio.sleep(5)
+                await asyncio.sleep(10)
                 continue
 
             active_ids = {pair["id"] for pair in pairs}
@@ -381,6 +506,8 @@ async def monitor_user(application, user_id):
                 ),
             )
 
+            # Высокий приоритет получает примерно вдвое
+            # больше проверок, чем обычный.
             schedule[pair["id"]] += (
                 0.5 if pair["priority"] else 1.0
             )
@@ -399,7 +526,8 @@ async def monitor_user(application, user_id):
                 )
 
                 if available:
-                    # Пара могла быть удалена, пока запрос выполнялся.
+                    # Проверяем, что пользователь не удалил пару,
+                    # пока выполнялся запрос.
                     current = db.execute(
                         """
                         SELECT * FROM pairs
@@ -410,56 +538,61 @@ async def monitor_user(application, user_id):
                         (pair["id"], user_id),
                     ).fetchone()
 
-                    if not current or not is_allowed(user_id):
-                        await asyncio.sleep(REQUEST_DELAY)
-                        continue
-
-                    await client(
-                        functions.channels.UpdateUsernameRequest(
-                            channel=channel,
-                            username=pair["target"],
+                    if current and is_allowed(user_id):
+                        await client(
+                            functions.channels.UpdateUsernameRequest(
+                                channel=channel,
+                                username=pair["target"],
+                            )
                         )
-                    )
 
-                    execute(
-                        """
-                        UPDATE pairs
-                        SET active = 0,
-                            channel_label = ?
-                        WHERE id = ?
-                        """,
-                        ("@" + pair["target"], pair["id"]),
-                    )
+                        execute(
+                            """
+                            UPDATE pairs
+                            SET active = 0,
+                                channel_label = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                "@" + pair["target"],
+                                pair["id"],
+                            ),
+                        )
 
-                    await notify(
-                        application,
-                        user_id,
-                        (
-                            f"✅ @{pair['target']} назначен каналу "
-                            f"{pair['channel_label']}.\n\n"
-                            "Эта пара остановлена. Остальные активные "
-                            "пары продолжат проверяться."
-                        ),
-                    )
+                        await notify(
+                            application,
+                            user_id,
+                            (
+                                f"✅ @{pair['target']} назначен каналу "
+                                f"{pair['channel_label']}.\n\n"
+                                "Эта пара остановлена. Остальные активные "
+                                "пары продолжат проверяться."
+                            ),
+                        )
 
-                await asyncio.sleep(REQUEST_DELAY)
+                maybe_reduce_delay(user_id)
+
+                row = get_user(user_id)
+                await asyncio.sleep(current_delay(row))
 
             except errors.FloodWaitError as exc:
-                until = save_flood(user_id, exc.seconds)
-                wait = max(0, int(until - time.time()))
+                new_delay = record_flood(user_id, exc.seconds)
 
                 await notify(
                     application,
                     user_id,
                     (
                         "⏳ Telegram ограничил частоту запросов.\n"
-                        f"Пауза: примерно {wait} сек.\n"
-                        "После неё мониторинг продолжится автоматически."
+                        f"Обязательная пауза: {exc.seconds + 5} сек.\n"
+                        f"Новый интервал проверок после паузы: "
+                        f"{new_delay:.0f} сек.\n\n"
+                        "Мониторинг продолжится автоматически."
                     ),
                 )
 
             except errors.UsernameOccupiedError:
-                await asyncio.sleep(REQUEST_DELAY)
+                row = get_user(user_id)
+                await asyncio.sleep(current_delay(row))
 
             except (
                 errors.UsernameInvalidError,
@@ -479,7 +612,8 @@ async def monitor_user(application, user_id):
                     ),
                 )
 
-                await asyncio.sleep(REQUEST_DELAY)
+                row = get_user(user_id)
+                await asyncio.sleep(current_delay(row))
 
             except (
                 errors.ChatAdminRequiredError,
@@ -501,7 +635,8 @@ async def monitor_user(application, user_id):
                     ),
                 )
 
-                await asyncio.sleep(REQUEST_DELAY)
+                row = get_user(user_id)
+                await asyncio.sleep(current_delay(row))
 
             except errors.RPCError as exc:
                 log.warning(
@@ -511,24 +646,28 @@ async def monitor_user(application, user_id):
                     type(exc).__name__,
                 )
 
-                await asyncio.sleep(10)
+                row = get_user(user_id)
+                await asyncio.sleep(max(30, current_delay(row)))
 
             except (OSError, ConnectionError):
-                log.warning("Ошибка сети user=%s", user_id)
-                await asyncio.sleep(30)
+                log.warning("Ошибка сети пользователя %s", user_id)
+                await asyncio.sleep(60)
 
     except asyncio.CancelledError:
         raise
 
     except Exception:
-        log.exception("Мониторинг остановлен user=%s", user_id)
+        log.exception(
+            "Мониторинг остановлен пользователя %s",
+            user_id,
+        )
 
         await notify(
             application,
             user_id,
             (
                 "⚠️ Мониторинг остановился из-за ошибки. "
-                "Проверьте настройки и перезапустите бота."
+                "Проверьте логи хостинга."
             ),
         )
 
@@ -566,7 +705,10 @@ async def login_by_qr(application, user_id):
         )
 
         try:
-            await asyncio.wait_for(qr_login.wait(), timeout=90)
+            await asyncio.wait_for(
+                qr_login.wait(),
+                timeout=90,
+            )
 
         except errors.SessionPasswordNeededError:
             await notify(
@@ -593,11 +735,10 @@ async def login_by_qr(application, user_id):
 
         me = await client.get_me()
 
-        # Один Telegram-аккаунт нельзя подключить к двум пользователям
-        # этого бота: это создало бы конкурирующие задачи.
         duplicate = db.execute(
             """
-            SELECT telegram_id FROM users
+            SELECT telegram_id
+            FROM users
             WHERE account_id = ?
               AND telegram_id != ?
               AND session IS NOT NULL
@@ -618,8 +759,6 @@ async def login_by_qr(application, user_id):
 
         old = get_user(user_id)
 
-        # Пары привязаны к аккаунту. При подключении другого аккаунта
-        # они удаляются, так как access_hash может быть недействителен.
         if old and old["account_id"] and old["account_id"] != me.id:
             execute(
                 "DELETE FROM pairs WHERE telegram_id = ?",
@@ -629,10 +768,15 @@ async def login_by_qr(application, user_id):
         execute(
             """
             UPDATE users
-            SET session = ?, account_id = ?
+            SET session = ?,
+                account_id = ?
             WHERE telegram_id = ?
             """,
-            (client.session.save(), me.id, user_id),
+            (
+                client.session.save(),
+                me.id,
+                user_id,
+            ),
         )
 
         await notify(
@@ -645,7 +789,7 @@ async def login_by_qr(application, user_id):
         raise
 
     except errors.FloodWaitError as exc:
-        save_flood(user_id, exc.seconds)
+        record_flood(user_id, exc.seconds)
 
         await notify(
             application,
@@ -654,15 +798,16 @@ async def login_by_qr(application, user_id):
         )
 
     except Exception:
-        # Не логируем содержимое QR и строку сессии.
-        log.warning("Ошибка QR-входа user=%s", user_id)
+        # Не выводим QR-код и строку сессии в логи.
+        log.warning("Ошибка QR-входа пользователя %s", user_id)
 
         await notify(
             application,
             user_id,
             (
                 "❌ Не удалось подключить аккаунт. "
-                "Проверьте настройки API на хостинге и попробуйте позже."
+                "Проверьте настройки API на хостинге "
+                "и попробуйте позже."
             ),
         )
 
@@ -674,6 +819,12 @@ async def login_by_qr(application, user_id):
                 pass
 
         await client.disconnect()
+
+        # При успешном повторном подключении старые пары продолжат работу.
+        # Если вход не завершился, прежняя сохранённая сессия тоже
+        # сможет продолжить мониторинг.
+        if is_allowed(user_id):
+            await start_worker(application, user_id)
 
 
 # ============================================================
@@ -707,10 +858,17 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     context.user_data.clear()
+
     await stop_login(user_id)
 
     if is_allowed(user_id):
-        await show_menu(update.message, user_id, "Действие отменено.")
+        await start_worker(context.application, user_id)
+
+        await show_menu(
+            update.message,
+            user_id,
+            "Действие отменено.",
+        )
     else:
         await update.message.reply_text(
             "Действие отменено. Для входа отправьте /start."
@@ -740,7 +898,9 @@ async def block(update: Update, context: ContextTypes.DEFAULT_TYPE):
     execute(
         """
         UPDATE users
-        SET blocked = 1, allowed = 0, session = NULL
+        SET blocked = 1,
+            allowed = 0,
+            session = NULL
         WHERE telegram_id = ?
         """,
         (user_id,),
@@ -839,6 +999,10 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     user_id = query.from_user.id
 
+    # Не обслуживаем кнопки в группах.
+    if query.message.chat.type != "private":
+        return
+
     if not is_allowed(user_id):
         await query.message.reply_text(
             "Доступ закрыт. Отправьте /start."
@@ -853,7 +1017,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await stop_worker(user_id)
 
         await query.message.reply_text(
-            "Создаю QR-код. Текущий мониторинг остановлен."
+            "Создаю QR-код. Текущий мониторинг временно остановлен."
         )
 
         login_tasks[user_id] = asyncio.create_task(
@@ -897,8 +1061,17 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines = ["📋 Ваши пары:\n"]
 
         for pair in pairs:
-            status = "🟢 активна" if pair["active"] else "⚪ остановлена"
-            priority = "⭐ высокий" if pair["priority"] else "обычный"
+            status = (
+                "🟢 активна"
+                if pair["active"]
+                else "⚪ остановлена"
+            )
+
+            priority = (
+                "⭐ высокий"
+                if pair["priority"]
+                else "обычный"
+            )
 
             lines.append(
                 f"#{pair['id']} | {pair['channel_label']} → "
@@ -908,7 +1081,9 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text = "\n".join(lines)
 
         for pos in range(0, len(text), 4000):
-            await query.message.reply_text(text[pos:pos + 4000])
+            await query.message.reply_text(
+                text[pos:pos + 4000]
+            )
 
     elif action == "priority":
         context.user_data["state"] = "priority"
@@ -943,11 +1118,16 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await query.message.reply_text(
             "📊 Статус\n\n"
-            f"Аккаунт: {'подключён' if row['session'] else 'не подключён'}\n"
+            f"Аккаунт: "
+            f"{'подключён' if row['session'] else 'не подключён'}\n"
             f"Активных пар: {len(pairs)}\n"
-            f"Мониторинг: {'работает' if running else 'остановлен'}\n"
-            f"Минимальная пауза: {REQUEST_DELAY:g} сек.\n"
-            f"Оставшаяся пауза Telegram: {remaining} сек."
+            f"Мониторинг: "
+            f"{'работает' if running else 'остановлен'}\n"
+            f"Текущий интервал: {current_delay(row):.0f} сек.\n"
+            f"Минимальный интервал: {BASE_DELAY:.0f} сек.\n"
+            f"Пауза Telegram: ещё {remaining} сек.\n\n"
+            "Интервал указан между запросами аккаунта, "
+            "а не между проверками одной пары."
         )
 
     elif action == "disconnect":
@@ -985,7 +1165,10 @@ def normalize_channel(text):
             "https://t.me/"
         ).strip("/")
 
-    if not re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]{3,31}", value):
+    if not re.fullmatch(
+        r"@[A-Za-z][A-Za-z0-9_]{3,31}",
+        value,
+    ):
         return None
 
     return value
@@ -994,7 +1177,10 @@ def normalize_channel(text):
 def normalize_target(text):
     value = text.strip().lstrip("@").lower()
 
-    if not re.fullmatch(r"[a-z][a-z0-9_]{3,30}[a-z0-9]", value):
+    if not re.fullmatch(
+        r"[a-z][a-z0-9_]{3,30}[a-z0-9]",
+        value,
+    ):
         return None
 
     return value
@@ -1011,6 +1197,7 @@ async def handle_text(
 
     if user_id != ADMIN_ID and row and row["blocked"]:
         context.user_data.clear()
+
         await update.message.reply_text(
             "Ваш доступ заблокирован администратором."
         )
@@ -1047,7 +1234,10 @@ async def handle_text(
                 )
             else:
                 password_attempts[user_id] = (attempts, 0)
-                await update.message.reply_text("Неверный пароль.")
+
+                await update.message.reply_text(
+                    "Неверный пароль."
+                )
 
             return
 
@@ -1060,7 +1250,12 @@ async def handle_text(
         )
 
         context.user_data.clear()
-        await show_menu(update.message, user_id, INSTRUCTIONS)
+
+        await show_menu(
+            update.message,
+            user_id,
+            INSTRUCTIONS,
+        )
         return
 
     if not is_allowed(user_id):
@@ -1107,6 +1302,7 @@ async def handle_text(
 
         if not channel_label or not row or not row["session"]:
             context.user_data.clear()
+
             await show_menu(
                 update.message,
                 user_id,
@@ -1116,6 +1312,7 @@ async def handle_text(
 
         if len(get_pairs(user_id)) >= MAX_PAIRS:
             context.user_data.clear()
+
             await show_menu(
                 update.message,
                 user_id,
@@ -1132,7 +1329,7 @@ async def handle_text(
             )
             return
 
-        # Останавливаем мониторинг на время работы с той же сессией.
+        # Останавливаем мониторинг на время использования сессии.
         await stop_worker(user_id)
 
         client = make_client(row["session"])
@@ -1150,7 +1347,10 @@ async def handle_text(
 
             entity = await client.get_entity(channel_label)
 
-            if not isinstance(entity, types.Channel) or entity.access_hash is None:
+            if (
+                not isinstance(entity, types.Channel)
+                or entity.access_hash is None
+            ):
                 await update.message.reply_text(
                     "Не удалось получить данные канала."
                 )
@@ -1186,11 +1386,11 @@ async def handle_text(
             )
 
         except errors.FloodWaitError as exc:
-            save_flood(user_id, exc.seconds)
+            new_delay = record_flood(user_id, exc.seconds)
 
             await update.message.reply_text(
-                f"Telegram установил паузу на {exc.seconds} сек. "
-                "Повторите позже."
+                f"Telegram установил паузу на {exc.seconds + 5} сек.\n"
+                f"Интервал проверок увеличен до {new_delay:.0f} сек."
             )
 
         except (ValueError, errors.RPCError):
@@ -1200,7 +1400,10 @@ async def handle_text(
             )
 
         except Exception:
-            log.exception("Ошибка добавления пары user=%s", user_id)
+            log.exception(
+                "Ошибка добавления пары пользователя %s",
+                user_id,
+            )
 
             await update.message.reply_text(
                 "Ошибка при добавлении пары. Проверьте логи хостинга."
@@ -1233,7 +1436,10 @@ async def handle_text(
             DELETE FROM pairs
             WHERE id = ? AND telegram_id = ?
             """,
-            (int(text), user_id),
+            (
+                int(text),
+                user_id,
+            ),
         )
 
         context.user_data.clear()
@@ -1241,7 +1447,11 @@ async def handle_text(
         await show_menu(
             update.message,
             user_id,
-            "✅ Пара удалена." if cursor.rowcount else "Пара не найдена.",
+            (
+                "✅ Пара удалена."
+                if cursor.rowcount
+                else "Пара не найдена."
+            ),
         )
 
     elif state == "priority":
@@ -1307,7 +1517,10 @@ async def post_init(application):
     for row in rows:
         await start_worker(application, row["telegram_id"])
 
-    log.info("Восстановлено задач: %s", len(rows))
+    log.warning(
+        "Бот запущен. Восстановлено задач: %s",
+        len(rows),
+    )
 
 
 async def post_shutdown(application):
@@ -1329,15 +1542,27 @@ def main():
         .build()
     )
 
-    # Бот работает только в личных сообщениях.
     private = filters.ChatType.PRIVATE
 
-    application.add_handler(CommandHandler("start", start, filters=private))
-    application.add_handler(CommandHandler("cancel", cancel, filters=private))
-    application.add_handler(CommandHandler("block", block, filters=private))
-    application.add_handler(CommandHandler("unblock", unblock, filters=private))
+    application.add_handler(
+        CommandHandler("start", start, filters=private)
+    )
 
-    application.add_handler(CallbackQueryHandler(button))
+    application.add_handler(
+        CommandHandler("cancel", cancel, filters=private)
+    )
+
+    application.add_handler(
+        CommandHandler("block", block, filters=private)
+    )
+
+    application.add_handler(
+        CommandHandler("unblock", unblock, filters=private)
+    )
+
+    application.add_handler(
+        CallbackQueryHandler(button)
+    )
 
     application.add_handler(
         MessageHandler(
