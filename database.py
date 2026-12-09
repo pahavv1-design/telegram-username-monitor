@@ -4,7 +4,6 @@ DB_NAME = "sniper_system.db"
 
 async def init_db():
     async with aiosqlite.connect(DB_NAME) as db:
-        # Пользователи бота и авторизация по паролю
         await db.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
@@ -13,7 +12,6 @@ async def init_db():
                 registered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        # Подключенные пользователями Telegram аккаунты
         await db.execute("""
             CREATE TABLE IF NOT EXISTS accounts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -23,7 +21,6 @@ async def init_db():
                 is_active BOOLEAN DEFAULT 1
             )
         """)
-        # Задачи захвата юзов
         await db.execute("""
             CREATE TABLE IF NOT EXISTS targets (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -100,12 +97,30 @@ async def get_active_targets():
     async with aiosqlite.connect(DB_NAME) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("""
-            SELECT t.*, a.session_string 
+            SELECT t.*, a.session_string, a.phone 
             FROM targets t
             JOIN accounts a ON t.account_id = a.id
             WHERE t.status = 'monitoring'
         """) as cursor:
             return await cursor.fetchall()
+
+async def get_user_targets(user_id: int):
+    """Получение всех целей конкретного юзера (активных и пойманных)"""
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("""
+            SELECT t.*, a.phone 
+            FROM targets t
+            LEFT JOIN accounts a ON t.account_id = a.id
+            WHERE t.user_id = ?
+            ORDER BY t.id DESC
+        """, (user_id,)) as cursor:
+            return await cursor.fetchall()
+
+async def delete_target(target_id: int, user_id: int):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("DELETE FROM targets WHERE id = ? AND user_id = ?", (target_id, user_id))
+        await db.commit()
 
 async def update_target_status(target_id: int, status: str):
     async with aiosqlite.connect(DB_NAME) as db:
