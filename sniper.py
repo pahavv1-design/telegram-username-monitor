@@ -1,5 +1,6 @@
 import asyncio
 import aiohttp
+from aiogram import Bot
 from telethon import TelegramClient, types
 from telethon.sessions import StringSession
 from telethon.tl.functions.account import UpdateUsernameRequest
@@ -8,26 +9,22 @@ from config import API_ID, API_HASH
 import database
 
 def parse_last_seen(status) -> str:
-    """Определение онлайна пользователя без ошибок импорта"""
     if isinstance(status, types.UserStatusOnline):
         return "В сети прямо сейчас 🟢"
     elif isinstance(status, types.UserStatusOffline):
         return f"Был в сети: {status.was_online.strftime('%d.%m.%Y %H:%M')} UTC"
     elif isinstance(status, types.UserStatusRecently):
-        return "Был недавно (от 1 сек до 2-3 дней)"
+        return "Был недавно (до 3 дней назад)"
     elif isinstance(status, types.UserStatusLastWeek):
-        return "Был на этой неделе (от 3 до 7 дней назад)"
+        return "На этой неделе (3-7 дней)"
     elif isinstance(status, types.UserStatusLastMonth):
-        return "Был в этом месяце (от 7 до 30 дней назад)"
+        return "В этом месяце (7-30 дней)"
     elif isinstance(status, types.UserStatusEmpty):
-        return "⚠️ Был очень давно (более месяца назад). Аккаунт заброшен и кандидат на удаление!"
+        return "⚠️ Был очень давно (более месяца). Кандидат на удаление!"
     return "Скрыто настройками приватности"
 
 async def check_username_http(username: str) -> bool:
-    """
-    Быстрый веб-чекер без обращения к MTProto сессиям.
-    Не расходует лимиты Telegram и исключает получение бана/FloodWait.
-    """
+    """Безопасная непрерывная проверка без затрагивания аккаунтов"""
     url = f"https://t.me/{username}"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -36,7 +33,7 @@ async def check_username_http(username: str) -> bool:
         async with aiohttp.ClientSession() as session:
             async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=2)) as resp:
                 text = await resp.text()
-                # Если страницы нет или юзернейм свободен
+                # Если страницы с описанием нет, значит юзернейм освободился
                 if "tgme_page_extra" not in text and ("If you have Telegram, you can view and contact" not in text):
                     return True
     except Exception:
@@ -58,14 +55,17 @@ async def instant_claim(session_string: str, username: str, mode: str, channel_i
             await client(ChannelUpdateUsernameRequest(channel=channel_id, username=username))
             return True
     except Exception as e:
-        print(f"[Ошибка захвата] {username}: {e}")
+        print(f"[Ошибка захвата @{username}]: {e}")
         return False
     finally:
         await client.disconnect()
     return False
 
-async def sniper_engine():
-    """Фоновый воркер: безопасный веб-мониторинг + мгновенный захват"""
+async def sniper_engine(bot: Bot):
+    """
+    Постоянный непрерывный мониторинг всех целей в базе.
+    При успехе отправляет мгновенное уведомление пользователю в ЛС.
+    """
     while True:
         try:
             targets = await database.get_active_targets()
@@ -76,7 +76,7 @@ async def sniper_engine():
             for target in targets:
                 username = target["target_username"].replace("@", "").strip()
                 
-                # Проверка без расхода лимитов Telegram
+                # Постоянная проверка дропа
                 is_dropped = await check_username_http(username)
                 
                 if is_dropped:
@@ -87,11 +87,32 @@ async def sniper_engine():
                         mode=target["mode"],
                         channel_id=target["channel_id"]
                     )
+                    
                     if success:
-                        print(f"✅ УСПЕШНО ЗАХВАЧЕН ЮЗЕРНЕЙМ: @{username}")
+                        print(f"✅ УСПЕШНО ЗАХВАЧЕН: @{username}")
                         await database.update_target_status(target["id"], "claimed")
+                        
+                        # МГНОВЕННОЕ УВЕДОМЛЕНИЕ В ТЕЛЕГРАМ
+                        try:
+                            mode_desc = "👤 Профиль аккаунта" if target["mode"] == "profile" else f"📢 Канал (ID: `{target['channel_id']}`)"
+                            await bot.send_message(
+                                chat_id=target["user_id"],
+                                text=(
+                                    f"🎉 **ПОЗДРАВЛЯЕМ! ЮЗЕРНЕЙМ УСПЕШНО ЗАХВАЧЕН!** 🎉\n\n"
+                                    f"🎯 **Юзернейм:** `@{username}`\n"
+                                    f"📍 **Куда занят:** {mode_desc}\n"
+                                    f"📱 **Аккаунт-снайпер:** `{target['phone']}`\n\n"
+                                    f"⚡ Перехват сработал моментально при освобождении."
+                                ),
+                                parse_mode="Markdown"
+                            )
+                        except Exception as notif_err:
+                            print(f"[Ошибка отправки пуша]: {notif_err}")
+                    else:
+                        print(f"❌ Не удалось занять @{username} (возможно, занял другой бот).")
                 
+                # Минимальная безопасная задержка ротации
                 await asyncio.sleep(0.5)
         except Exception as e:
-            print(f"[Критическая ошибка цикла]: {e}")
+            print(f"[Критическая ошибка цикла снайпера]: {e}")
             await asyncio.sleep(2)
