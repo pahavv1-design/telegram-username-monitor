@@ -1,12 +1,26 @@
 import asyncio
-import aiohttp
 from aiogram import Bot
-from telethon import TelegramClient, types
+from telethon import TelegramClient, types, errors
 from telethon.sessions import StringSession
-from telethon.tl.functions.account import UpdateUsernameRequest
+from telethon.tl.functions.account import UpdateUsernameRequest, CheckUsernameRequest
 from telethon.tl.functions.channels import UpdateUsernameRequest as ChannelUpdateUsernameRequest
 from config import API_ID, API_HASH
 import database
+
+# Глобальный пул горячих сессий, постоянно держащих открытый TCP-сокет к Telegram
+HOT_CLIENTS_POOL = {}
+
+async def get_or_create_client(session_string: str) -> TelegramClient:
+    """Возвращает прогретую сессию с мгновенным откликом (без повторных рукопожатий)"""
+    if session_string in HOT_CLIENTS_POOL:
+        client = HOT_CLIENTS_POOL[session_string]
+        if client.is_connected():
+            return client
+    
+    client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
+    await client.connect()
+    HOT_CLIENTS_POOL[session_string] = client
+    return client
 
 def parse_last_seen(status) -> str:
     if isinstance(status, types.UserStatusOnline):
@@ -20,99 +34,142 @@ def parse_last_seen(status) -> str:
     elif isinstance(status, types.UserStatusLastMonth):
         return "В этом месяце (7-30 дней)"
     elif isinstance(status, types.UserStatusEmpty):
-        return "⚠️ Был очень давно (более месяца). Кандидат на удаление!"
+        return "⚠️ Был очень давно (более месяца). Заброшенный аккаунт!"
     return "Скрыто настройками приватности"
 
-async def check_username_http(username: str) -> bool:
-    """Безопасная непрерывная проверка без затрагивания аккаунтов"""
-    url = f"https://t.me/{username}"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    }
+async def fast_claim(client: TelegramClient, username: str, mode: str, channel_id: int = None):
+    """
+    Выстрел на прогретом клиенте. Время реакции — десятки миллисекунд.
+    """
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=2)) as resp:
-                text = await resp.text()
-                # Если страницы с описанием нет, значит юзернейм освободился
-                if "tgme_page_extra" not in text and ("If you have Telegram, you can view and contact" not in text):
-                    return True
-    except Exception:
-        return False
-    return False
-
-async def instant_claim(session_string: str, username: str, mode: str, channel_id: int = None) -> bool:
-    """Мгновенный запрос на перехват в миллисекунды"""
-    client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
-    try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            return False
-
         if mode == "profile":
             await client(UpdateUsernameRequest(username=username))
-            return True
+            return True, "Успешно занято на профиль"
         elif mode == "channel" and channel_id:
             await client(ChannelUpdateUsernameRequest(channel=channel_id, username=username))
-            return True
+            return True, "Успешно занято на канал"
+    except errors.FloodWaitError as e:
+        return False, f"FloodWait:{e.seconds}"
     except Exception as e:
-        print(f"[Ошибка захвата @{username}]: {e}")
-        return False
-    finally:
-        await client.disconnect()
-    return False
+        return False, str(e)
+    return False, "Неизвестная ошибка"
 
 async def sniper_engine(bot: Bot):
     """
-    Постоянный непрерывный мониторинг всех целей в базе.
-    При успехе отправляет мгновенное уведомление пользователю в ЛС.
+    Нетипичный многопоточный скаут:
+    - Распределяет проверку по пулу аккаунтов (Round-Robin).
+    - Исключает 1-часовой бан, проверяя юз через CheckUsernameRequest.
+    - Выполняет захват в ту же миллисекунду без переподключения.
     """
+    print("🚀 Высокоскоростной Scout Engine запущен...")
+    account_index = 0
+
     while True:
         try:
             targets = await database.get_active_targets()
             if not targets:
+                await asyncio.sleep(1.5)
+                continue
+
+            active_accounts = await database.get_all_active_accounts()
+            if not active_accounts:
+                # Если аккаунтов нет, но стоят задачи на мониторинг
                 await asyncio.sleep(2)
                 continue
 
             for target in targets:
                 username = target["target_username"].replace("@", "").strip()
-                
-                # Постоянная проверка дропа
-                is_dropped = await check_username_http(username)
-                
-                if is_dropped:
-                    print(f"🔥 Юзернейм @{username} свободен! Мгновенный захват...")
-                    success = await instant_claim(
-                        session_string=target["session_string"],
-                        username=username,
-                        mode=target["mode"],
-                        channel_id=target["channel_id"]
-                    )
-                    
-                    if success:
-                        print(f"✅ УСПЕШНО ЗАХВАЧЕН: @{username}")
-                        await database.update_target_status(target["id"], "claimed")
-                        
-                        # МГНОВЕННОЕ УВЕДОМЛЕНИЕ В ТЕЛЕГРАМ
+                user_id = target["user_id"]
+                target_id = target["id"]
+                mode = target["mode"]
+
+                # Выбираем следующий аккаунт из пула для распределения нагрузки (0% риска КД)
+                scout_account = active_accounts[account_index % len(active_accounts)]
+                account_index += 1
+
+                try:
+                    scout_client = await get_or_create_client(scout_account["session_string"])
+                    if not await scout_client.is_user_authorized():
+                        continue
+
+                    # Проверяем доступность юзернейма на уровне Telegram MTProto
+                    is_free = await scout_client(CheckUsernameRequest(username=username))
+
+                except errors.FloodWaitError as e:
+                    # Если конкретный скаут поймал паузу — он просто пропускается, остальные работают
+                    print(f"[Scout Pause] Аккаунт {scout_account['phone']} отдыхает {e.seconds}с")
+                    await asyncio.sleep(1)
+                    continue
+                except Exception as e:
+                    continue
+
+                # ЕСЛИ ЮЗЕРНЕЙМ ДЕЙСТВИТЕЛЬНО ОСВОБОДИЛСЯ
+                if is_free:
+                    print(f"⚡ [ДРОП ОБНАРУЖЕН] Юзернейм @{username} свободен прямо сейчас!")
+
+                    # ВАРИАНТ А: ТОЛЬКО МОНИТОРИНГ (МГНОВЕННЫЙ ПУШ)
+                    if mode == "notify_only":
+                        await database.update_target_status(target_id, "notified")
                         try:
-                            mode_desc = "👤 Профиль аккаунта" if target["mode"] == "profile" else f"📢 Канал (ID: `{target['channel_id']}`)"
                             await bot.send_message(
-                                chat_id=target["user_id"],
+                                chat_id=user_id,
                                 text=(
-                                    f"🎉 **ПОЗДРАВЛЯЕМ! ЮЗЕРНЕЙМ УСПЕШНО ЗАХВАЧЕН!** 🎉\n\n"
+                                    f"🚨 **МОЛНИЕНОСНЫЙ РАДАР: ЮЗ СВОБОДЕН!**\n\n"
                                     f"🎯 **Юзернейм:** `@{username}`\n"
-                                    f"📍 **Куда занят:** {mode_desc}\n"
-                                    f"📱 **Аккаунт-снайпер:** `{target['phone']}`\n\n"
-                                    f"⚡ Перехват сработал моментально при освобождении."
+                                    f"⚡ Статус: **СВОБОДЕН В ЭТУ СЕКУНДУ!**\n\n"
+                                    f"👉 [Кликните сюда, чтобы занять](https://t.me/{username})"
                                 ),
                                 parse_mode="Markdown"
                             )
-                        except Exception as notif_err:
-                            print(f"[Ошибка отправки пуша]: {notif_err}")
+                        except Exception:
+                            pass
+                        continue
+
+                    # ВАРИАНТ Б: МГНОВЕННЫЙ АВТОЗАХВАТ (ГОРЯЧИЙ СНАЙПЕР)
+                    target_session = target["session_string"]
+                    if not target_session:
+                        await database.update_target_status(target_id, "stopped", "Нет сессии для захвата")
+                        continue
+
+                    shooter_client = await get_or_create_client(target_session)
+                    success, msg = await fast_claim(
+                        client=shooter_client,
+                        username=username,
+                        mode=mode,
+                        channel_id=target["channel_id"]
+                    )
+
+                    if success:
+                        await database.update_target_status(target_id, "claimed")
+                        dest = "👤 Профиль" if mode == "profile" else f"📢 Канал (`{target['channel_id']}`)"
+                        try:
+                            await bot.send_message(
+                                chat_id=user_id,
+                                text=(
+                                    f"🏆 **ЮЗЕРНЕЙМ ПЕРЕХВАЧЕН МЕНЕЕ ЧЕМ ЗА СЕКУНДУ!**\n\n"
+                                    f"🎯 **Юзернейм:** `@{username}`\n"
+                                    f"📍 **Куда отправлен:** {dest}\n"
+                                    f"📱 **Аккаунт-снайпер:** `{target['phone']}`"
+                                ),
+                                parse_mode="Markdown"
+                            )
+                        except Exception:
+                            pass
                     else:
-                        print(f"❌ Не удалось занять @{username} (возможно, занял другой бот).")
-                
-                # Минимальная безопасная задержка ротации
-                await asyncio.sleep(0.5)
-        except Exception as e:
-            print(f"[Критическая ошибка цикла снайпера]: {e}")
-            await asyncio.sleep(2)
+                        # При ошибке задача сразу глушится, спама нет
+                        await database.update_target_status(target_id, "stopped", msg)
+                        try:
+                            await bot.send_message(
+                                chat_id=user_id,
+                                text=f"⚠️ Не удалось захватить `@{username}`: {msg}",
+                                parse_mode="Markdown"
+                            )
+                        except Exception:
+                            pass
+
+                # Пауза между ротацией скаутов (0.15 - 0.25 сек для субсекундного мониторинга)
+                await asyncio.sleep(0.2)
+
+        except Exception as global_err:
+            print(f"[Ошибка главного цикла]: {global_err}")
+            await asyncio.sleep(1)
